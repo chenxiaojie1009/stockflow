@@ -163,7 +163,8 @@ export async function migrate(db, initialPassword, fresh = false) {
 
 function sync(path) {
   if (process.platform === 'win32' && statSync(path).isDirectory()) return
-  const fd = openSync(path, 'r')
+  // FlushFileBuffers on Windows requires a file handle with write access.
+  const fd = openSync(path, process.platform === 'win32' ? 'r+' : 'r')
   try {
     fsyncSync(fd)
   } finally {

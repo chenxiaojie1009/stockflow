@@ -38,11 +38,21 @@ const app = createApp({
 const server = app.listen(port, host, () =>
   console.log('物资通 v2' + (demo ? '（本机演示）' : '') + ' http://' + host + ':' + port),
 )
-for (const signal of ['SIGINT', 'SIGTERM'])
-  process.once(signal, () =>
-    server.close(() => {
-      clearInterval(timer)
-      db.close()
-      lock.close()
-    }),
-  )
+let stopping = false
+function shutdown() {
+  if (stopping) return
+  stopping = true
+  clearInterval(timer)
+  server.close(() => {
+    db.close()
+    lock.close()
+  })
+}
+for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, shutdown)
+
+// The Windows service owns this pipe. EOF also covers a service host crash.
+if (env.STOCKFLOW_SERVICE === '1') {
+  process.stdin.once('end', shutdown)
+  process.stdin.once('error', shutdown)
+  process.stdin.resume()
+}
