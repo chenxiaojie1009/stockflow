@@ -11,3 +11,9 @@ backups/
 .test-store-*/
 .test-db-*/
 *.partial
+*.wzt
+*.pem
+!release-public.pem
+updates/
+.stockflow-paths.json
+.verification/

@@ -15,7 +15,7 @@ import {
   restore,
   verify,
 } from '../server/storage.js'
-const password = 'test-storage-123'
+const password = 'test-store12'
 function paths(t) {
   const dir = mkdtempSync(join(process.cwd(), '.test-store-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -79,7 +79,7 @@ test('备份恢复、恢复前快照、损坏文件拒绝、每天不重复备�
   const bad = join(p.dir, 'invalid.sqlite')
   writeFileSync(bad, 'invalid')
   await assert.rejects(restore(p, bad, password))
-  assert.equal(verifyFile(p.file), 2)
+  assert.equal(verifyFile(p.file), 3)
   assert.notEqual(cli(p, 'restore', file).status, 0)
   assert.equal(cli(p, 'restore', file, '--confirm').status, 0)
   db = existing(p.file)
@@ -119,7 +119,7 @@ test('进程被强制终止后，WAL 恢复已提交单据，回滚半笔审批'
   child.kill('SIGKILL')
   await exited
   const db = existing(p.file)
-  assert.equal(verify(db), 2)
+  assert.equal(verify(db), 3)
   const row = db.prepare('SELECT * FROM records').get()
   assert.deepEqual(JSON.parse(row.phases), ['一期', '三期'])
   assert.equal(row.status, 'pending')

@@ -56,6 +56,7 @@ export function Header({
           {(
             [
               ['/', LayoutGrid, '申请首页'],
+              ['/purchases', ShoppingCart, '采购物资'],
               ['/records', ClipboardList, '我的申请'],
               ['/admin', ShieldCheck, '管理后台'],
             ] as const

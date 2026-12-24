@@ -2,9 +2,11 @@ import express from 'express'
 import { parse, serialize } from 'cookie'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
-import { readFileSync } from 'node:fs'
+import { readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { addEvent, addRecord, atomic, issueToken, singleRecord, tokenKey } from './db.js'
-import { application, change, filters, people, search } from './records.js'
+import { application, change, filters, people, purchaseDetail, purchases, search } from './records.js'
 import {
   approvals,
   allowed,
@@ -17,7 +19,7 @@ import {
   username,
   kinds,
 } from './accounts.js'
-import { listBackups, snapshot, version } from './storage.js'
+import { listBackups, migrate, restoreOnline, snapshot, version } from './storage.js'
 import { exportRecords, importRecords, template } from './transfer.js'
 
 const release = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
@@ -45,6 +47,7 @@ export function createApp({
   secure = false,
   trustedProxy = false,
   backups,
+  maintenance,
   health = { error: '' },
 }) {
   const app = express()
@@ -63,11 +66,13 @@ export function createApp({
     next()
   })
   const cookieName = demo ? 'wzt_demo_v2' : 'wzt_auth_v2'
+  const schema = () => db.prepare('PRAGMA user_version').get().user_version
+  const binary = (req) => ['/admin/restore-file', '/admin/upgrade-file'].includes(req.path)
   const csrf = (req, res, next) => {
     res.set('Cache-Control', 'no-store')
     if (
       !['GET', 'HEAD'].includes(req.method) &&
-      (!req.is('application/json') || req.get('x-wzt') !== '1')
+      (!req.is(binary(req) ? 'application/octet-stream' : 'application/json') || req.get('x-wzt') !== '1')
     )
       throw bad(403, '无效请求来源')
     req.token = tokenKey(parse(req.headers.cookie || '')[cookieName] || '')
@@ -97,10 +102,11 @@ export function createApp({
     WHERE sessions.token=? AND sessions.expires>? AND people.enabled=1`,
       )
       .get(token, Date.now())
-  api.use(express.json({ limit: '2mb' }))
+  const json = express.json({ limit: '2mb' })
+  api.use((req, res, next) => req.path.startsWith('/admin/import/') ? next() : json(req, res, next))
   api.get('/session', (req, res) => {
     const user = lookup(req.token)
-    res.json({ user: user ? publicUser(user) : null, demo })
+    res.json({ user: user ? publicUser(user) : null, demo, needsUpgrade: schema() < version })
   })
   api.post('/login', limit(30, 60000), async (req, res) => {
     const data = z.object({ username, password: z.string().max(128) }).parse(req.body)
@@ -143,7 +149,20 @@ export function createApp({
   })
   api.use((req, res, next) => {
     if (req.user.mustChange) throw bad(403, '请先更改初始密码')
+    if (schema() < version && !/^\/admin\/(system|upgrade|backups(?:\/[^/]+)?)$/.test(req.path))
+      throw bad(409, '系统升级待完成，请联系总管理员登录升级')
     next()
+  })
+  api.get('/purchases', (req, res) => res.json(purchases(db, filters.parse(req.query))))
+  api.get('/purchases/:id', (req, res) => {
+    const purchase = purchaseDetail(db, req.params.id)
+    if (!purchase) throw bad(404, '未找到该采购单')
+    res.json(purchase)
+  })
+  api.get('/handlers', (req, res) => {
+    if (!allowed(req.user, 'pickup')) throw bad(403, '没有领用申请权限')
+    res.json(db.prepare(`SELECT id,name,department,username FROM people
+      WHERE enabled=1 AND username IS NOT NULL ORDER BY department,name,username`).all())
   })
   function detail(req, res) {
     const row = db.prepare('SELECT person,kind FROM records WHERE id=?').get(req.params.id)
@@ -180,7 +199,7 @@ export function createApp({
   admin.get('/records', (req, res) => res.json(search(db, scopedFilters(req))))
   admin.get('/records.csv', (req, res) => exportRecords(db, scopedFilters(req), res))
   admin.get('/template/:kind', (req, res) => template(scope(req, req.params.kind), res))
-  admin.post('/import/:kind', limit(30, 60000), (req, res) =>
+  admin.post('/import/:kind', limit(30, 60000), express.json({ limit: '12mb' }), (req, res) =>
     res.json(importRecords(db, scope(req, req.params.kind), req.user, req.body)),
   )
   admin.get('/records/:id', detail)
@@ -220,7 +239,11 @@ export function createApp({
   admin.get('/system', (req, res) =>
     res.json({
       version: release,
-      schema: version,
+      schema: schema(),
+      targetSchema: version,
+      dir: maintenance?.dir,
+      backupDir: backups,
+      demo,
       backups: listBackups(backups),
       backupError: health.error,
     }),
@@ -233,18 +256,58 @@ export function createApp({
     if (!listBackups(backups).some((b) => b.name === req.params.name)) throw bad(404, '备份不存在')
     res.download(req.params.name, req.params.name, { root: backups })
   })
+  const limited = limit(12, 60000)
+  const maintain = (action) => async (req, res) => {
+    requireRoot(req)
+    if (demo && !['/restore', '/upgrade'].includes(req.path)) throw bad(403, '演示模式不支持此操作')
+    const binaryBody = Buffer.isBuffer(req.body)
+    if (binaryBody ? req.get('x-confirm') !== '1' : req.body?.confirm !== true)
+      throw bad(400, '请先确认维护操作')
+    const run = () => action(req)
+    const result = maintenance ? await maintenance.exclusive(run) : await run()
+    res.json({ ok: true, result })
+  }
+  admin.post('/upgrade', limited, maintain(async () => {
+    if (schema() === version) throw bad(409, '数据库已是当前版本')
+    snapshot(db, backups, 'upgrade')
+    await migrate(db)
+  }))
+  admin.post('/directories', limited, maintain((req) => {
+    const path = z.string().trim().min(1).max(1024)
+    maintenance.changePaths(z.object({ dir: path, backups: path }).parse(req.body))
+  }))
+  admin.post('/restore', limited, maintain((req) => {
+    const { name } = req.body
+    if (!listBackups(backups).some((b) => b.name === name)) throw bad(404, '备份不存在')
+    restoreOnline(db, join(backups, name), backups)
+  }))
+  const raw = (limit) => express.raw({ type: 'application/octet-stream', limit, inflate: false })
+  admin.post('/restore-file', limited, raw('128mb'), maintain((req) => {
+    if (!Buffer.isBuffer(req.body)) throw bad(400, '请选择备份文件')
+    const file = join(maintenance.dir, randomUUID() + '.partial')
+    writeFileSync(file, req.body, { flag: 'wx', mode: 0o600 })
+    try {
+      restoreOnline(db, file, backups)
+    } finally {
+      unlinkSync(file)
+    }
+  }))
+  admin.post('/upgrade-file', limited, raw('16mb'), maintain((req) => {
+    if (!Buffer.isBuffer(req.body)) throw bad(400, '请选择升级包')
+    return maintenance.upgrade(req.body)
+  }))
   api.use('/admin', admin)
   api.use((req, res) => res.status(404).json({ message: '接口不存在' }))
   app.use('/api', api)
   app.use(express.static(dist, { index: false }))
-  app.get(['/', '/records', '/admin', '/admin/people', '/admin/system'], (req, res) => {
-    res.set('Cache-Control', 'no-cache').sendFile(dist + 'index.html')
+  app.get(['/', '/records', '/purchases', '/admin', '/admin/people', '/admin/system'], (req, res) => {
+    res.set('Cache-Control', 'no-cache').sendFile('index.html', { root: dist })
   })
   app.use((err, req, res, next) => {
     if (res.headersSent) return next(err)
     if (err instanceof z.ZodError || err.type === 'entity.parse.failed')
       return res.status(400).json({ message: '请检查填写的内容和格式' })
-    if (err.status === 413) return res.status(413).json({ message: '提交内容过长' })
+    if (err.status === 413) return res.status(413).json({ message: '文件或提交内容超过大小限制' })
     if (!err.status || err.status >= 500) console.error(err)
     res
       .status(err.status || 500)

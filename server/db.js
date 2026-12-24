@@ -46,11 +46,17 @@ export function addRecord(db, user, data, created = new Date().toISOString(), ac
     .prepare('SELECT id FROM records WHERE person=? AND requestKey=?')
     .get(user.id, data.requestKey)
   if (existing) return existing.id
+  const handler = data.handlerId
+    ? db.prepare('SELECT name,username FROM people WHERE id=? AND enabled=1 AND username IS NOT NULL').get(data.handlerId)
+    : null
+  if (data.handlerId && !handler)
+    throw Object.assign(Error('经办人账号不存在或已停用，请重新选择'), { status: 400 })
   const id = db
     .prepare(
       `INSERT INTO records
-      (person,name,department,phone,kind,items,purpose,expected,warehouse,created,status,requestKey,phases,createdBy,sourceNo)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      (person,name,department,phone,kind,items,purpose,expected,warehouse,created,status,requestKey,phases,createdBy,sourceNo,
+       useLocation,hasTicket,ticketNo,returned,handler)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     )
     .run(
       user.id,
@@ -68,7 +74,13 @@ export function addRecord(db, user, data, created = new Date().toISOString(), ac
       JSON.stringify(data.phases),
       actor.id,
       data.sourceNo || null,
+      data.useLocation || null,
+      data.hasTicket == null ? null : Number(data.hasTicket),
+      data.ticketNo || null,
+      data.returned == null ? null : Number(data.returned),
+      handler ? who(handler) : null,
     ).lastInsertRowid
+  if (data.photo) db.prepare('INSERT INTO photos(record,photo) VALUES(?,?)').run(id, data.photo)
   const prefix = data.kind === 'purchase' ? 'CG' : 'LY'
   const day = inShanghai(created).slice(0, 10).replaceAll('-', '')
   db.prepare('UPDATE records SET number=? WHERE id=?').run(
@@ -101,7 +113,11 @@ export function addEvent(db, id, status, note, actor, time = new Date().toISOStr
 
 export function cleanRecord(row) {
   const { requestKey, ...record } = row
-  return { ...record, items: JSON.parse(record.items), phases: JSON.parse(record.phases) }
+  return {
+    ...record, items: JSON.parse(record.items), phases: JSON.parse(record.phases),
+    hasTicket: record.hasTicket == null ? null : !!record.hasTicket,
+    returned: record.returned == null ? null : !!record.returned,
+  }
 }
 
 export function singleRecord(db, id) {
@@ -109,5 +125,6 @@ export function singleRecord(db, id) {
   const events = db
     .prepare('SELECT status, note, created,actor FROM events WHERE record=? ORDER BY id')
     .all(id)
-  return { ...cleanRecord(record), events }
+  const photo = db.prepare('SELECT photo FROM photos WHERE record=?').get(id)?.photo
+  return { ...cleanRecord(record), events, photo }
 }

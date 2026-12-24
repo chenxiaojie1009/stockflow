@@ -5,35 +5,57 @@ import {
   fsyncSync,
   mkdirSync,
   openSync,
+  realpathSync,
   readdirSync,
   readFileSync,
   renameSync,
   statSync,
   unlinkSync,
+  writeFileSync,
 } from 'node:fs'
-import { dirname, join, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { atomic, connect } from './db.js'
-import { insertUser, passwordHash } from './accounts.js'
+import { bad, insertUser, password, passwordHash } from './accounts.js'
 
-export const version = 2
+export const version = 3
 const appId = 1465537586
 const schema = readFileSync(new URL('./schema-v1.sql', import.meta.url), 'utf8')
-export function locations(demo = false) {
-  const dir = resolve(process.env.DATA_DIR || 'data')
-  const file = join(dir, demo ? 'example-v2.sqlite' : 'stock.sqlite')
-  const backups = demo
-    ? join(dir, 'demo-backups')
-    : resolve(process.env.BACKUP_DIR || join(dir, 'backups'))
-  for (const path of [dir, backups]) {
-    for (const folder of ['dist', 'public']) {
-      const assets = resolve(fileURLToPath(new URL('../' + folder, import.meta.url)))
-      if (path === assets || path.startsWith(assets + sep))
-        throw Error('数据与备份目录必须位于静态资源目录之外')
-    }
+function canonical(path) {
+  if (existsSync(path)) return realpathSync.native(path)
+  const parent = dirname(path)
+  if (parent === path) return path
+  return join(canonical(parent), relative(parent, path))
+}
+export function safeDirectory(path) {
+  if (!isAbsolute(path) || /^[\\/]{2}/.test(path) ||
+      (process.platform === 'win32' && (!/^[a-z]:[\\/]/i.test(path) || /[:*?"<>|]|[. ](?:[\\/]|$)/.test(path.slice(2)))))
+    throw bad(400, '请填写服务器本地磁盘上的绝对目录路径')
+  const target = canonical(resolve(path))
+  const root = fileURLToPath(new URL('../', import.meta.url))
+  for (const folder of ['dist', 'public', 'updates', 'server', 'node_modules']) {
+    const sub = relative(canonical(join(root, folder)), target)
+    if (!isAbsolute(sub) && sub !== '..' && !sub.startsWith('..' + sep))
+      throw bad(400, '数据与备份目录必须位于程序和静态资源目录之外')
   }
-  return { dir, file, backups }
+  return target
+}
+export function locations(demo = false) {
+  const initial = safeDirectory(resolve(process.env.DATA_DIR || 'data'))
+  const config = join(initial, '.stockflow-paths.json')
+  const saved = !demo && existsSync(config) ? JSON.parse(readFileSync(config, 'utf8')) : null
+  const dir = saved ? safeDirectory(saved.dir) : initial
+  const file = join(dir, demo ? 'example-v2.sqlite' : 'stock.sqlite')
+  const backups = demo ? join(dir, 'demo-backups')
+    : safeDirectory(saved ? saved.backups : resolve(process.env.BACKUP_DIR || join(dir, 'backups')))
+  return { dir, file, backups, config }
+}
+
+export function saveConfig(file, data) {
+  const temp = file + '.' + randomUUID() + '.partial'
+  writeFileSync(temp, JSON.stringify(data), { flag: 'wx', mode: 0o600 })
+  publish(temp, file)
 }
 
 // The service and maintenance commands hold the same process lifetime lock.
@@ -53,7 +75,7 @@ export function lockStore({ file, dir }) {
 function versionOf(db) {
   const n = db.prepare('PRAGMA user_version').get().user_version
   const id = db.prepare('PRAGMA application_id').get().application_id
-  if (n === version && id === appId) return version
+  if ((n === 2 || n === version) && id === appId) return n
   if (
     !n &&
     !id &&
@@ -76,7 +98,11 @@ export function verify(db) {
     db.prepare('PRAGMA foreign_key_check').get()
   )
     throw Error('数据库完整性检查失败')
-  if (v === version) {
+  if (v >= 2) {
+    if (v >= 3) {
+      db.prepare('SELECT useLocation,hasTicket,ticketNo,returned,handler FROM records LIMIT 0')
+      db.prepare('SELECT record,photo FROM photos LIMIT 0')
+    }
     db.prepare('SELECT phases,createdBy,sourceNo FROM records LIMIT 0')
     db.prepare('SELECT actor FROM events LIMIT 0')
     if (
@@ -98,7 +124,9 @@ export function verify(db) {
     if (
       !db
         .prepare(
-          "SELECT 1 FROM people,json_each(permissions) WHERE enabled=1 AND passwordHash IS NOT NULL AND value='root'",
+          `SELECT 1 FROM people,json_each(permissions)
+            WHERE enabled=1 AND username IS NOT NULL AND length(passwordHash)=161
+              AND substr(passwordHash,33,1)=':' AND value='root'`,
         )
         .get()
     )
@@ -117,10 +145,70 @@ function readOnly(file, fn) {
 }
 export const verifyFile = (file) => readOnly(file, verify)
 
+// Restore data only. Never install SQL schema, views, triggers or sessions from an uploaded file.
+export function restoreOnline(db, source, backups) {
+  let from
+  try {
+    from = readOnly(source, (backup) => {
+      if (backup.prepare("SELECT 1 FROM sqlite_schema WHERE type IN ('view','trigger') OR sql LIKE 'CREATE VIRTUAL%'").get())
+        throw Error('不支持的备份结构')
+      return verify(backup)
+    })
+  } catch {
+    throw bad(400, '备份损坏或格式不正确，请选择物资通生成的完整备份')
+  }
+  if (from < 2) throw bad(400, '网页恢复支持 2.0 及以上的备份，1.0 备份请先离线升级')
+  snapshot(db, backups, 'restore')
+  db.prepare('ATTACH DATABASE ? AS recovered').run(source)
+  try {
+    atomic(db, () => {
+      db.exec('DELETE FROM sessions; DELETE FROM photos; DELETE FROM events; DELETE FROM records; DELETE FROM people')
+      for (const table of ['people', 'records', 'events', 'photos']) {
+        if (from === 2 && table === 'photos') continue
+        const columns = db.prepare('PRAGMA main.table_info(' + table + ')').all()
+          .map((c) => c.name)
+          .filter((name) => from !== 2 || table !== 'records' ||
+            !['useLocation', 'hasTicket', 'ticketNo', 'returned', 'handler'].includes(name))
+          .join(',')
+        db.exec(`INSERT INTO main.${table} (${columns}) SELECT ${columns} FROM recovered.${table}`)
+      }
+      verify(db)
+    })
+  } catch {
+    throw bad(400, '备份数据不兼容或不完整，已回滚，原数据未改变')
+  } finally {
+    db.exec('DETACH DATABASE recovered')
+  }
+}
+
+export function copyLive(db, paths) {
+  if (['', '-shm', '-wal', '-journal'].some((ext) => existsSync(paths.file + ext)))
+    throw bad(409, '目标目录已有数据库或日志，请指定新的数据目录')
+  const temp = paths.file + '.' + randomUUID() + '.partial'
+  db.prepare('VACUUM INTO ?').run(temp)
+  if (verifyFile(temp) !== version) throw Error('数据副本校验失败')
+  publish(temp, paths.file)
+  return existing(paths.file)
+}
+
+function upgradeRecords(db) {
+  db.exec(`
+    ALTER TABLE records ADD COLUMN useLocation TEXT;
+    ALTER TABLE records ADD COLUMN hasTicket INTEGER;
+    ALTER TABLE records ADD COLUMN ticketNo TEXT;
+    ALTER TABLE records ADD COLUMN returned INTEGER;
+    ALTER TABLE records ADD COLUMN handler TEXT;
+    CREATE TABLE photos(record INTEGER PRIMARY KEY REFERENCES records(id), photo TEXT NOT NULL);
+    PRAGMA user_version=${version};
+  `)
+  verify(db)
+}
 export async function migrate(db, initialPassword, fresh = false) {
-  if (!fresh && verify(db) === version) return
-  if (!initialPassword || initialPassword.trim().length < 12 || initialPassword.length > 128)
-    throw Error('请先设置 12 至 128 位 ADMIN_PASSWORD 作为初始总管理员密码')
+  const from = fresh ? 0 : verify(db)
+  if (from === version) return
+  if (from === 2) return atomic(db, () => upgradeRecords(db))
+  if (!password.safeParse(initialPassword).success)
+    throw Error('请先设置 6 至 12 位 ADMIN_PASSWORD 作为初始总管理员密码')
   const hash = await passwordHash(initialPassword)
   atomic(db, () => {
     if (fresh) db.exec(schema)
@@ -157,13 +245,13 @@ export async function migrate(db, initialPassword, fresh = false) {
       hash,
       false,
     )
-    verify(db)
+    upgradeRecords(db)
   })
 }
 
 function sync(path) {
   if (process.platform === 'win32' && statSync(path).isDirectory()) return
-  const fd = openSync(path, 'r')
+  const fd = openSync(path, process.platform === 'win32' ? 'r+' : 'r')
   try {
     fsyncSync(fd)
   } finally {
@@ -177,8 +265,9 @@ function publish(temp, final) {
 }
 export function listBackups(dir) {
   if (!existsSync(dir)) return []
-  return readdirSync(dir)
-    .filter((n) => /^stock-(auto|manual|upgrade|restore)-[0-9TZ.-]+-[a-f0-9]{8}\.sqlite$/.test(n))
+  return readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && /^stock-(auto|manual|upgrade|restore)-[0-9TZ.-]+-[a-f0-9]{8}\.sqlite$/.test(entry.name))
+    .map((entry) => entry.name)
     .map((name) => {
       const st = statSync(join(dir, name))
       return { name, size: st.size, created: st.mtime.toISOString() }
@@ -214,12 +303,13 @@ export function daily(db, dir) {
     return snapshot(db, dir, 'auto')
 }
 
-export function existing(file) {
+export function existing(file, allowV2 = false) {
   if (!existsSync(file) || !statSync(file).size)
     throw Error('未找到原数据库，请核对 DATA_DIR。仅全新安装可执行 npm run init。')
   const db = connect(file)
   try {
-    if (verify(db) !== version) throw Error('检测到旧版，请先停服并执行 npm run upgrade')
+    const v = verify(db)
+    if (v !== version && !(allowV2 && v === 2)) throw Error('检测到旧版，请先停服并执行 npm run upgrade')
     return db
   } catch (err) {
     db.close()

@@ -1,16 +1,10 @@
 import { connect } from './db.js'
-import {
-  locations,
-  lockStore,
-  initialize,
-  verify,
-  verifyFile,
-  migrate,
-  restore,
-  snapshot,
-} from './storage.js'
+import { locations, lockStore } from './storage.js'
+import { activeDirectory, loadRelease } from './releases.js'
 import { existsSync } from 'node:fs'
 process.umask(0o077)
+const { storage } = await loadRelease(activeDirectory())
+const { initialize, verify, verifyFile, migrate, restore, snapshot } = storage
 const [action, source, confirm] = process.argv.slice(2)
 const paths = locations()
 async function run() {

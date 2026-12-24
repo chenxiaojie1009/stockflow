@@ -152,6 +152,7 @@ function App() {
   const people = root && route === '/admin/people',
     system = root && route === '/admin/system'
   const home = route === '/' || (route.startsWith('/admin') && !admin)
+  const purchases = route === '/purchases'
   const apply = allowed(user, 'purchase') || allowed(user, 'pickup')
   const save = async () => {
     await reload()
@@ -174,6 +175,15 @@ function App() {
         <ErrorText error={error} />
       </main>
     )
+  if (session.needsUpgrade) return (
+    <main className="wrap content">
+      <div className="title-block between">
+        <h1>物资通 · 系统升级</h1>
+        <button className="btn" onClick={logout}>退出登录</button>
+      </div>
+      {root ? <SystemPanel /> : <p className="notice">系统升级待完成，请联系总管理员登录升级。</p>}
+    </main>
+  )
   return (
     <>
       <Header
@@ -186,7 +196,7 @@ function App() {
       <main className="wrap content">
         <ErrorText error={error} />
         <div className="title-block between">
-          <h1>{home ? '物资申请' : admin ? '管理后台' : '我的申请'}</h1>
+          <h1>{home ? '物资申请' : purchases ? '采购物资' : admin ? '管理后台' : '我的申请'}</h1>
           <span className="date">
             <CalendarDays size={17} />
             {friendlyDate()}
@@ -198,13 +208,17 @@ function App() {
           ) : (
             <section className="panel no-access">
               <Empty
-                text={admin ? '当前账号仅有审批权限' : '当前账号暂无申请权限，请联系总管理员'}
+                text={scope(user).length ? '当前账号仅有审批权限' : '当前账号可查看采购物资和进度'}
                 action={
-                  admin ? (
+                  scope(user).length ? (
                     <button className="btn primary" onClick={() => go('/admin')}>
                       前往审批
                     </button>
-                  ) : undefined
+                  ) : (
+                    <button className="btn primary" onClick={() => go('/purchases')}>
+                      查看采购物资
+                    </button>
+                  )
                 }
               />
             </section>
@@ -236,7 +250,7 @@ function App() {
         ) : (
           <Records
             key={route + (person?.id || '') + '-' + user.id}
-            mode={home ? 'recent' : people ? 'people' : admin ? 'admin' : 'mine'}
+            mode={home ? 'recent' : purchases ? 'purchases' : people ? 'people' : admin ? 'admin' : 'mine'}
             version={version}
             user={user}
             details={(id) => setOverlay({ type: 'detail', id })}
@@ -300,11 +314,12 @@ function App() {
         </Modal>
       )}
       {overlay?.type === 'detail' && (
-        <Modal title="申请详情" onClose={close} wide>
+        <Modal title={purchases ? '采购物资详情' : '申请详情'} onClose={close} wide>
           <RecordDetail
             viewer={user.id}
             id={overlay.id}
             admin={admin}
+            shared={purchases}
             changed={() => setVersion((v) => v + 1)}
           />
         </Modal>

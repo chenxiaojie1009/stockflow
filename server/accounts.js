@@ -30,9 +30,9 @@ export const username = z
   .regex(/^[a-z0-9][a-z0-9._-]{2,39}$/)
 export const password = z
   .string()
-  .min(10)
-  .max(128)
-  .refine((s) => s.trim().length >= 10)
+  .min(6)
+  .max(12)
+  .refine((s) => s.trim().length >= 6)
 const accountForm = z.object({
   username,
   name: z.string().trim().min(1).max(32),

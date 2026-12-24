@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import {
   UserRound,
   LockKeyhole,
@@ -6,14 +6,11 @@ import {
   EyeOff,
   ArrowRight,
   Download,
-  DatabaseBackup,
   FileUp,
-  ShieldCheck,
-  HardDriveDownload,
   PackageCheck,
 } from 'lucide-react'
-import { api, permissions, scope, kinds, shanghai, type Person, type Permission, type Kind } from './api'
-import { useSubmit } from './forms'
+import { api, permissions, scope, kinds, type Person, type Permission, type Kind } from './api'
+import { preparePhoto, useSubmit } from './forms'
 import { ErrorText } from './ui'
 
 type After = () => Promise<void>
@@ -142,15 +139,15 @@ export function PasswordForm({ success, initial = false }: { success: After; ini
           name="password"
           required
           type="password"
-          minLength={10}
-          maxLength={128}
-          placeholder="至少 10 位"
+          minLength={6}
+          maxLength={12}
+          placeholder="6–12 位，可用纯数字"
           autoComplete="new-password"
         />
       </label>
       <label>
         确认新密码
-        <input name="confirm" required type="password" autoComplete="new-password" />
+        <input name="confirm" required minLength={6} maxLength={12} type="password" autoComplete="new-password" />
       </label>
       <ErrorText error={error} />
       <button className="btn primary" disabled={busy}>
@@ -242,10 +239,10 @@ export function AccountForm({
               autoComplete="new-password"
               type="password"
               name="password"
-              minLength={10}
-              maxLength={128}
+              minLength={6}
+              maxLength={12}
               required={!item?.username}
-              placeholder="至少 10 位，下次登录时需修改"
+              placeholder="6–12 位，可用纯数字，下次登录时需修改"
             />
           </label>
         )}
@@ -291,17 +288,29 @@ export function AccountForm({
 
 export function ImportForm({ user, success }: { user: Person; success: (msg: string) => void }) {
   const [kind, setKind] = useState<Kind>(scope(user)[0])
-  const [preview, setPreview] = useState<{ records: number; items: number; csv: string }>()
+  const [preview, setPreview] = useState<{ records: number; items: number; csv: string; photos: Record<string,string> }>()
   const { submit, busy, error } = useSubmit(async (f) => {
     const file = f.get('file') as File
     if (file.size > 1000000) throw Error('文件不能超过 1 MB')
     const csv = preview?.csv || (await file.text())
+    const photos: Record<string,string> = preview?.photos || Object.create(null)
+    if (!preview && kind === 'purchase') {
+      let size = 0
+      for (const image of f.getAll('photos') as File[]) {
+        const no = image.name.replace(/\.[^.]+$/, '')
+        if (photos[no]) throw Error('照片文件名重复，请按登记单号命名')
+        photos[no] = await preparePhoto(image)
+        size += photos[no].length
+        if (size > 10000000) throw Error('照片总量过大，请拆分为多次导入')
+      }
+    }
     if (csv.includes('�')) throw Error('请另存为 CSV UTF-8 格式后再导入')
     const result = await api<{ records: number; items: number }>('/admin/import/' + kind, {
       csv,
+      photos,
       confirm: !!preview,
     })
-    if (!preview) setPreview({ ...result, csv })
+    if (!preview) setPreview({ ...result, csv, photos })
     else success('已导入 ' + result.records + ' 笔申请，等待其他管理员审批')
   })
   return (
@@ -343,6 +352,14 @@ export function ImportForm({ user, success }: { user: Person; success: (msg: str
           onChange={() => setPreview(undefined)}
         />
       </label>
+      {kind === 'purchase' && (
+        <label>
+          每单一张采购照片，按登记单号命名（如 P-001.jpg）
+          <small>导入后的采购内容、照片和进度对所有登录用户可见。</small>
+          <input type="file" name="photos" required multiple disabled={busy}
+            accept="image/jpeg,image/png,image/webp" onChange={() => setPreview(undefined)} />
+        </label>
+      )}
       {preview && (
         <p className="notice">
           校验通过，共 {preview.records} 笔申请、{preview.items}{' '}
@@ -357,91 +374,4 @@ export function ImportForm({ user, success }: { user: Person; success: (msg: str
     </form>
   )
 }
-type Info = {
-  version: string
-  schema: number
-  backupError: string
-  backups: { name: string; created: string; size: number }[]
-}
-export function SystemPanel() {
-  const [info, setInfo] = useState<Info>()
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const load = async (create = false) => {
-    setBusy(true)
-    setError('')
-    try {
-      if (create) await api('/admin/backups', {})
-      setInfo(await api<Info>('/admin/system'))
-    } catch (err) {
-      setError((err as Error).message)
-    } finally {
-      setBusy(false)
-    }
-  }
-  useEffect(() => {
-    void load()
-  }, [])
-  return (
-    <div className="maintenance">
-      <section className="panel stack">
-        <div className="between">
-          <h2>
-            <DatabaseBackup />
-            数据备份
-          </h2>
-          <button className="btn primary" disabled={busy} onClick={() => load(true)}>
-            {busy ? '请稍候…' : '立即备份'}
-          </button>
-        </div>
-        <p className="muted">
-          每天自动备份，保留最近 14 份自动快照。备份包含全部单据和账号，请下载到独立的安全存储。
-        </p>
-        <ErrorText error={error || info?.backupError || ''} />
-        <ul className="backups">
-          {info?.backups.map((b) => (
-            <li key={b.name} className="between">
-              <div>
-                {b.name.includes('-auto-')
-                  ? '自动备份'
-                  : b.name.includes('-upgrade-')
-                    ? '升级前备份'
-                    : b.name.includes('-restore-')
-                      ? '恢复前备份'
-                      : '手动备份'}
-                <small>
-                  {shanghai(b.created)} · {Math.ceil(b.size / 1024)} KB
-                </small>
-              </div>
-              <a className="btn" href={'/api/admin/backups/' + b.name} download>
-                <HardDriveDownload />
-                下载
-              </a>
-            </li>
-          ))}
-        </ul>
-        {info && !info.backups.length && <p>尚无备份</p>}
-      </section>
-      <section className="panel stack">
-        <h2>
-          <ShieldCheck />
-          系统升级与恢复
-        </h2>
-        {info && (
-          <p>
-            物资通 v{info.version}　数据库版本 {info.schema}
-          </p>
-        )}
-        <p className="muted">
-          升级和恢复需在服务器停服后执行。先下载备份并保留原程序，确认新版本指向原数据目录。
-        </p>
-        <h3>升级系统</h3>
-        <p>解压新版程序，安装依赖，配置原 DATA_DIR 后执行下方命令。升级前自动备份。</p>
-        <code>npm run upgrade</code>
-        <h3>恢复备份</h3>
-        <p>先校验备份文件。恢复会替换当前数据，请核对备份时间。详细步骤见交付包 README。</p>
-        <code>npm run verify -- 备份文件路径</code>
-      </section>
-    </div>
-  )
-}
+export { SystemPanel } from './SystemPanel'

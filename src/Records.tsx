@@ -18,15 +18,18 @@ import {
   scope,
   permissions,
   type Person,
+  type Purchase,
+  type Status,
   type Row,
   type Page,
 } from './api'
 import { Badge, Empty, ErrorText, Type } from './ui'
 
 type Filters = { phase: string; q: string; kind: string; status: string; start: string; end: string }
+type Results = Page<Row | Person | Purchase> & { counts?: Record<Status, number> }
 const blank: Filters = { phase: '', q: '', kind: '', status: '', start: '', end: '' }
 type Props = {
-  mode: 'recent' | 'mine' | 'admin' | 'people'
+  mode: 'recent' | 'mine' | 'admin' | 'people' | 'purchases'
   version: number
   user: Person
   edit: (p?: Person) => void
@@ -203,6 +206,45 @@ function RecordTable({
     </>
   )
 }
+function PurchaseList({ list, details }: { list: Purchase[]; details: Props['details'] }) {
+  return (
+    <div className="purchase-list">
+      <div className="purchase-grid purchase-head" aria-hidden="true">
+        <span>物资名称 / 规格型号</span>
+        <span>数量</span>
+        <span>申请部门 / 分期</span>
+        <span>期望到货</span>
+        <span>采购进度 / 更新时间</span>
+        <span />
+      </div>
+      <ul>
+        {list.map((r) => (
+          <li key={r.id}>
+            <button className="purchase-grid" onClick={() => details(r.id)}>
+              <span className="purchase-items">
+                {r.items.map((item, i) => (
+                  <span className="purchase-item" key={i}>
+                    <span><b>{item.name}</b>{item.spec && <small>{item.spec}</small>}</span>
+                    <strong>{item.qty} {item.unit}</strong>
+                  </span>
+                ))}
+                <small className="serial">{r.number}</small>
+              </span>
+              <span className="purchase-dept">
+                {r.department}<small>{r.phases.join('、') || '旧版未标注'}</small>
+              </span>
+              <span className="purchase-eta"><span>期望到货　</span>{r.expected || '未指定'}</span>
+              <span className="purchase-status">
+                <Badge status={r.status} /><small>{shanghai(r.updated || r.created)}</small>
+              </span>
+              <ChevronRight size={17} aria-hidden="true" />
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
 function Select({
   title,
   value,
@@ -241,9 +283,10 @@ export default function Records({
   see,
 }: Props) {
   const recent = mode === 'recent',
+    purchases = mode === 'purchases',
     people = mode === 'people',
     admin = mode === 'admin' || people
-  const [data, setData] = useState<Page<Row | Person>>()
+  const [data, setData] = useState<Results>()
   const [filter, setFilter] = useState(blank)
   const [term, setTerm] = useState('')
   const [page, setPage] = useState(1)
@@ -255,7 +298,8 @@ export default function Records({
   const params = new URLSearchParams({ page: String(page), size: String(size) })
   for (const [k, v] of Object.entries(filter)) if (v) params.set(k, v)
   if (admin && !people && person) params.set('person', String(person.id))
-  const url = (admin ? '/admin' : '') + (people ? '/people' : '/records') + '?' + params
+  const path = purchases ? '/purchases' : people ? '/admin/people' : admin ? '/admin/records' : '/records'
+  const url = path + '?' + params
   const change = (f: Partial<Filters>) => {
     setFilter((v) => ({ ...v, ...f }))
     setPage(1)
@@ -267,9 +311,16 @@ export default function Records({
     return () => clearTimeout(t)
   }, [term, filter.q])
   useEffect(() => {
+    if (!purchases) return
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') setRefresh((n) => n + 1)
+    }, 30000)
+    return () => clearInterval(timer)
+  }, [purchases])
+  useEffect(() => {
     const controller = new AbortController()
     setError('')
-    api<Page<Row | Person>>(url, undefined, controller.signal)
+    api<Results>(url, undefined, controller.signal)
       .then((result) => {
         if (controller.signal.aborted) return
         if (!result.list.length && page > 1) setPage(Math.max(1, Math.ceil(result.total / size)))
@@ -306,6 +357,17 @@ export default function Records({
   const pageCount = Math.ceil((data?.total || 0) / size)
   return (
     <section className={'panel records ' + mode}>
+      {purchases && (
+        <div className="purchase-tabs" role="group" aria-label="按采购进度筛选">
+          {Object.entries({ '': '全部', ...states }).map(([status, label]) => (
+            <button key={status} aria-pressed={filter.status === status} onClick={() => change({ status })}>
+              {label}
+              <b>{!data?.counts ? '–' : status ? data.counts[status as Status]
+                : Object.values(data.counts).reduce((a, b) => a + b, 0)}</b>
+            </button>
+          ))}
+        </div>
+      )}
       {recent ? (
         <div className="between recent-head">
           <h2>最近申请</h2>
@@ -335,26 +397,30 @@ export default function Records({
               placeholder={
                 people
                   ? '搜索账号、姓名、部门或手机号'
-                  : admin
-                    ? '搜索单号、申请人或物资'
-                    : '搜索登记单号或物资名称'
+                  : purchases
+                    ? '物资、规格、单号、部门或用途'
+                    : admin
+                      ? '单号、物资、人员、位置或票号'
+                      : '单号、物资、位置或票号'
               }
             />
           </div>
           {!people && (
             <>
-              <Select
-                title="全部类型"
-                value={filter.kind}
-                options={admin ? Object.fromEntries(scope(user).map((k) => [k, kinds[k]])) : kinds}
-                change={(kind) => change({ kind })}
-              />
-              <Select
-                title="全部状态"
-                value={filter.status}
-                options={states}
-                change={(status) => change({ status })}
-              />
+              {!purchases && <>
+                <Select
+                  title="全部类型"
+                  value={filter.kind}
+                  options={admin ? Object.fromEntries(scope(user).map((k) => [k, kinds[k]])) : kinds}
+                  change={(kind) => change({ kind })}
+                />
+                <Select
+                  title="全部状态"
+                  value={filter.status}
+                  options={states}
+                  change={(status) => change({ status })}
+                />
+              </>}
               <Select
                 title="全部分期"
                 value={filter.phase}
@@ -426,11 +492,13 @@ export default function Records({
           text={
             filtered
               ? '没有符合条件的记录'
-              : people
-                ? '暂无账号'
-                : recent
-                  ? '提交申请后，可在这里查看审批进度'
-                  : '暂无申请记录'
+              : purchases
+                ? '暂无采购物资'
+                : people
+                  ? '暂无账号'
+                  : recent
+                    ? '提交申请后，可在这里查看审批进度'
+                    : '暂无申请记录'
           }
           action={
             filtered ? (
@@ -440,6 +508,8 @@ export default function Records({
             ) : null
           }
         />
+      ) : purchases ? (
+        <PurchaseList list={data.list as Purchase[]} details={details} />
       ) : people ? (
         <PeopleTable edit={edit} list={data.list as Person[]} see={see} />
       ) : (

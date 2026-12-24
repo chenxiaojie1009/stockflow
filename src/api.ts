@@ -17,7 +17,7 @@ export type Person = Profile & {
   created: string
   count?: number
 }
-export type Session = { user: Person | null; demo: boolean }
+export type Session = { user: Person | null; demo: boolean; needsUpgrade: boolean }
 export const allowed = (user: Person, p: Permission) =>
   user.permissions.includes('root') || user.permissions.includes(p)
 export const scope = (user: Person) =>
@@ -38,12 +38,23 @@ export type Row = Profile & {
   created: string
   expected?: string
   warehouse?: string
+  useLocation?: string
+  hasTicket?: boolean | null
+  ticketNo?: string
+  returned?: boolean | null
+  handler?: string
   purpose: string
   person: number
 }
-export type Details = Row & { events: History[] }
+export type Details = Row & { events: History[]; photo?: string }
+export type Purchase = Pick<Row, 'id' | 'number' | 'kind' | 'department' | 'phases' | 'items' |
+  'purpose' | 'created' | 'expected' | 'status'> & { updated: string }
+export type PurchaseDetails = Omit<Purchase, 'updated'> & {
+  events: Pick<History, 'status' | 'created'>[]
+  photo?: string
+}
 export type Page<T> = { total: number; list: T[] }
-export type Route = '/' | '/admin/system' | '/records' | '/admin' | '/admin/people'
+export type Route = '/' | '/purchases' | '/admin/system' | '/records' | '/admin' | '/admin/people'
 
 export const kinds = { purchase: '采购需求', pickup: '物资领取' }
 export const states = { pending: '待审批', approved: '已通过', done: '已完成', rejected: '已驳回' }
@@ -65,8 +76,10 @@ export function friendlyDate() {
 export async function api<T = unknown>(path: string, data?: object, signal?: AbortSignal): Promise<T> {
   const response = await fetch('/api' + path, {
     method: data ? 'POST' : 'GET',
-    body: data ? JSON.stringify(data) : undefined,
-    headers: data ? { 'Content-Type': 'application/json', 'X-Wzt': '1' } : {},
+    body: data instanceof File ? data : data ? JSON.stringify(data) : undefined,
+    headers: data instanceof File
+      ? { 'Content-Type': 'application/octet-stream', 'X-Wzt': '1', 'X-Confirm': '1' }
+      : data ? { 'Content-Type': 'application/json', 'X-Wzt': '1' } : {},
     signal,
   }).catch((err) => {
     if (err.name === 'AbortError') throw err
